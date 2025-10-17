@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <title>Prototype Territorial — France 1km réel (bordures réglables)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <style>
+    body, html, #map { height: 100%; margin: 0; padding: 0; font-family: Arial, sans-serif; }
+    #controls { position: absolute; top: 10px; left: 10px; z-index: 1000; background: rgba(255,255,255,0.98); padding: 10px; border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,0.18); width: 340px; max-height: 92vh; overflow:auto; }
+    #controls h3 { margin: 0 0 8px 0; font-size: 16px; }
+    .btn { padding:6px 10px; border-radius:6px; border: none; cursor: pointer; margin-right:6px; }
+    .btn-primary { background:#2b8aef; color:white; }
+    .btn-danger { background:#ef5350; color:white; }
+    .tile-popup { font-size:14px; }
+    #log { max-height:160px; overflow:auto; margin-top:8px; background:#f8f8f8; padding:6px; border-radius:4px; font-size:13px; }
+    label { display:block; margin-top:8px; font-size:13px; }
+    input[type="text"], input[type="color"], input[type="range"]{ width:100%; padding:6px; border:1px solid #ccc; border-radius:4px; }
+    small.gray { color:#666; }
+    .info-row { margin-top:8px; font-size:13px; }
+    .inline { display:inline-block; vertical-align:middle; }
+    .row { display:flex; gap:8px; align-items:center; }
+  </style>
+</head>
+<body>
+<div id="controls">
+  <h3>Prototype Territorial — France (1 km réel)</h3>
+  <div>
+    <label>Nom du joueur</label>
+    <input id="playerName" placeholder="Ton nom" />
+    <label>Drapeau / emoji (ex: 🇫🇷 or 🛡️)</label>
+    <input id="playerFlag" placeholder="Emoji ou lettre" />
+    <div style="margin-top:8px;">
+      <button id="saveProfile" class="btn btn-primary">Sauvegarder</button>
+      <button id="reset" class="btn">Réinitialiser</button>
+    </div>
+
+    <div class="info-row">
+      <strong>Argent :</strong> <span id="money">0</span><br/>
+      <strong>Tuile(s) possédées :</strong> <span id="count">0</span><br/>
+      <strong>Cooldown conquête :</strong> <span id="cdConquer">OK</span><br/>
+      <strong>Cooldown attaque :</strong> <span id="cdAttack">OK</span><br/>
+      <small class="gray">Démo : conquête 15s, attaque 30s, revenu 5s. Les périodes réelles seront 3h/6h.</small>
+    </div>
+
+    <label style="margin-top:10px">Apparence des tuiles</label>
+    <div class="row">
+      <div style="flex:1">
+        <label style="font-size:12px">Couleur bordure</label>
+        <input id="borderColor" type="color" value="#000000" />
+      </div>
+      <div style="width:90px">
+        <label style="font-size:12px">Épaisseur</label>
+        <input id="borderWidth" type="range" min="0" max="4" step="0.1" value="1.2" />
+        <div style="font-size:12px" id="borderWidthVal">1.2 px</div>
+      </div>
+    </div>
+    <div class="row" style="margin-top:6px;">
+      <label style="font-size:12px; margin:0"><input id="showGrid" type="checkbox" checked /> <span style="vertical-align:middle">Afficher grille</span></label>
+      <div style="margin-left:auto; font-size:12px; color:#666">Limite viewport : 3000 tuiles</div>
+    </div>
+
+    <div class="loading" id="loadingInfo">Grille dynamique 1 km × 1 km (chargement sécurisé)...</div>
+    <div id="log"></div>
+    <div style="margin-top:8px; font-size:12px; color:#444">Conseil : zoome jusqu'à voir les tuiles, ajuste la couleur/épaisseur si besoin.</div>
+  </div>
+</div>
+
+<div id="map"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+(() => {
+  try {
+    // --- Config demo ---
+    const FRANCE_BBOX = { minLat: 41.3, maxLat: 51.1, minLng: -5.2, maxLng: 9.6 };
+    const TILE_M = 1000;
+    const CONQUER_COOLDOWN_MS = 15000;
+    const ATTACK_COOLDOWN_MS = 30000;
+    const CONQUER_COST = 10;
+    const ATTACK_COST = 20;
+    const INCOME_PERIOD_MS = 5000;
+    const INCOME_PER_TILE = 1;
+
+    // storage keys
+    const STORAGE_PLAYER = 'demo_player_fr_1km_v1_visual';
+    const STORAGE_TILES_OWNERS = 'demo_tiles_owners_fr_1km_v1_visual';
+    const STORAGE_VISUAL = 'demo_visual_settings_v1';
+
+    // mercator helpers
+    const R_MAJOR = 6378137.0;
+    const ORIGIN_SHIFT = Math.PI * R_MAJOR;
+    function lonToMetersX(lon){ return lon * ORIGIN_SHIFT / 180.0; }
+    function latToMetersY(lat){ const rad = lat * Math.PI / 180.0; return R_MAJOR * Math.log(Math.tan((Math.PI/4) + (rad/2))); }
+    function metersXToLon(mx){ return (mx / ORIGIN_SHIFT) * 180.0; }
+    function metersYToLat(my){ return (2 * Math.atan(Math.exp(my / R_MAJOR)) - Math.PI/2) * 180.0 / Math.PI; }
+    function latLngToMeters(lat, lng){ return { mx: lonToMetersX(lng), my: latToMetersY(lat) }; }
+    function metersToLatLng(mx, my){ return { lat: metersYToLat(my), lng: metersXToLon(mx) }; }
+
+    const franceSW = latLngToMeters(FRANCE_BBOX.minLat, FRANCE_BBOX.minLng);
+    const franceNE = latLngToMeters(FRANCE_BBOX.maxLat, FRANCE_BBOX.maxLng);
+    const FR_M = {
+      minX: Math.floor(franceSW.mx / TILE_M) * TILE_M,
+      maxX: Math.ceil(franceNE.mx / TILE_M) * TILE_M,
+      minY: Math.floor(franceSW.my / TILE_M) * TILE_M,
+      maxY: Math.ceil(franceNE.my / TILE_M) * TILE_M
+    };
+
+    const map = L.map('map', { preferCanvas: true }).fitBounds([[FRANCE_BBOX.minLat, FRANCE_BBOX.minLng],[FRANCE_BBOX.maxLat, FRANCE_BBOX.maxLng]]);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap contributors' }).addTo(map);
+
+    // load data
+    let owners = loadOwners();
+    let player = loadPlayer();
+    let visual = loadVisual();
+
+    function loadOwners(){ const raw = localStorage.getItem(STORAGE_TILES_OWNERS); if(raw){ try{return JSON.parse(raw);}catch(e){console.error(e);} } return {}; }
+    function saveOwners(){ try{ localStorage.setItem(STORAGE_TILES_OWNERS, JSON.stringify(owners)); }catch(e){ console.error('saveOwners', e);} }
+    function loadPlayer(){ const raw = localStorage.getItem(STORAGE_PLAYER); if(raw){ try{return JSON.parse(raw);}catch(e){} } return { name:null, flag:null, money:50, conqueredCount:0, lastConquerAt:0, lastAttackAt:0 }; }
+    function savePlayer(){ try{ localStorage.setItem(STORAGE_PLAYER, JSON.stringify(player)); updateUI(); }catch(e){ console.error('savePlayer', e);} }
+    function loadVisual(){ const raw = localStorage.getItem(STORAGE_VISUAL); if(raw){ try{return JSON.parse(raw);}catch(e){} } return { borderColor:'#000000', borderWidth:1.2, showGrid:true }; }
+    function saveVisual(){ try{ localStorage.setItem(STORAGE_VISUAL, JSON.stringify(visual)); }catch(e){ console.error('saveVisual', e);} }
+
+    // DOM bindings
+    const elName = document.getElementById('playerName');
+    const elFlag = document.getElementById('playerFlag');
+    const btnSave = document.getElementById('saveProfile');
+    const btnReset = document.getElementById('reset');
+    const elMoney = document.getElementById('money');
+    const elCount = document.getElementById('count');
+    const elCdConq = document.getElementById('cdConquer');
+    const elCdAtt = document.getElementById('cdAttack');
+    const elLog = document.getElementById('log');
+    const elBorderColor = document.getElementById('borderColor');
+    const elBorderWidth = document.getElementById('borderWidth');
+    const elBorderWidthVal = document.getElementById('borderWidthVal');
+    const elShowGrid = document.getElementById('showGrid');
+    const elLoading = document.getElementById('loadingInfo');
+
+    // init visual controls
+    elBorderColor.value = visual.borderColor || '#000000';
+    elBorderWidth.value = visual.borderWidth || 1.2;
+    elBorderWidthVal.textContent = (visual.borderWidth || 1.2) + ' px';
+    elShowGrid.checked = visual.showGrid !== false;
+
+    elBorderColor.addEventListener('input', ()=> { visual.borderColor = elBorderColor.value; saveVisual(); renderTiles(); });
+    elBorderWidth.addEventListener('input', ()=> { visual.borderWidth = parseFloat(elBorderWidth.value); elBorderWidthVal.textContent = visual.borderWidth + ' px'; saveVisual(); renderTiles(); });
+    elShowGrid.addEventListener('change', ()=> { visual.showGrid = elShowGrid.checked; saveVisual(); renderTiles(); });
+
+    btnSave.onclick = ()=> {
+      player.name = elName.value.trim() || prompt('Choisis un nom:') || 'Joueur';
+      player.flag = elFlag.value.trim() || '🏳️';
+      savePlayer();
+      renderTiles();
+      log('Profil sauvegardé.');
+    };
+    btnReset.onclick = ()=> {
+      if(!confirm('Réinitialiser la démo (perd toutes les données locales) ?')) return;
+      localStorage.removeItem(STORAGE_TILES_OWNERS);
+      localStorage.removeItem(STORAGE_PLAYER);
+      localStorage.removeItem(STORAGE_VISUAL);
+      owners = {};
+      player = loadPlayer();
+      visual = loadVisual();
+      elBorderColor.value = visual.borderColor;
+      elBorderWidth.value = visual.borderWidth;
+      elBorderWidthVal.textContent = visual.borderWidth + ' px';
+      elShowGrid.checked = visual.showGrid;
+      saveOwners();
+      savePlayer();
+      saveVisual();
+      renderTiles();
+      log('Démo réinitialisée.');
+    };
+
+    // layer
+    const layerGroup = L.layerGroup().addTo(map);
+
+    function ownerColor(flag){ if(!flag) return '#e6e6e6'; let h=0; for(let i=0;i<flag.length;i++) h = flag.charCodeAt(i) + ((h<<5)-h); return `hsl(${Math.abs(h)%360} 70% 55%)`; }
+
+    function renderTiles(){
+      layerGroup.clearLayers();
+      const bounds = map.getBounds();
+      const pad = 1000;
+      const sw = bounds.getSouthWest();
+      const ne = bounds.getNorthEast();
+      const swm = latLngToMeters(sw.lat, sw.lng);
+      const nem = latLngToMeters(ne.lat, ne.lng);
+
+      let minx = Math.floor((swm.mx - pad) / TILE_M) * TILE_M;
+      let maxx = Math.ceil((nem.mx + pad) / TILE_M) * TILE_M;
+      let miny = Math.floor((swm.my - pad) / TILE_M) * TILE_M;
+      let maxy = Math.ceil((nem.my + pad) / TILE_M) * TILE_M;
+
+      minx = Math.max(minx, FR_M.minX);
+      maxx = Math.min(maxx, FR_M.maxX);
+      miny = Math.max(miny, FR_M.minY);
+      maxy = Math.min(maxy, FR_M.maxY);
+
+      const estCount = (Math.abs(maxx - minx) / TILE_M) * (Math.abs(maxy - miny) / TILE_M);
+      const MAX_TILES = 3000;
+      if(estCount > MAX_TILES){
+        elLoading.textContent = 'Viewport trop grand — zoomer pour afficher les tuiles (limite = ' + MAX_TILES + ' tiles). Estimation: ' + Math.round(estCount);
+        return;
+      } else {
+        elLoading.textContent = 'Grille 1km affichée dynamiquement. Zoomer/déplacer pour charger d\'autres tuiles.';
+      }
+
+      for(let mx = minx; mx < maxx; mx += TILE_M){
+        for(let my = miny; my < maxy; my += TILE_M){
+          const bl = metersToLatLng(mx, my);
+          const tr = metersToLatLng(mx + TILE_M, my + TILE_M);
+          if(!isFinite(bl.lat) || !isFinite(tr.lat)) continue;
+          const tx = Math.round(mx / TILE_M);
+          const ty = Math.round(my / TILE_M);
+          const key = tx + '_' + ty;
+          const owner = owners[key] || null;
+          const fill = owner ? ownerColor(owner.flag) : '#ffffff00'; // transparent fill for empty to see map under
+          const stroke = visual.showGrid ? visual.borderColor : 'transparent';
+          const weight = visual.showGrid ? visual.borderWidth : 0;
+          const rect = L.rectangle([[bl.lat, bl.lng],[tr.lat, tr.lng]], {
+            color: stroke,
+            weight: weight,
+            fillColor: fill,
+            fillOpacity: owner ? 0.55 : 0.06,
+            interactive: true
+          }).addTo(layerGroup);
+          rect.on('click', ()=> onTileClick(mx, my, key));
+          if(map.getZoom() >= 7 && owner){
+            const center = metersToLatLng(mx + TILE_M/2, my + TILE_M/2);
+            L.marker([center.lat, center.lng], { interactive:false, icon: L.divIcon({ className:'tile-label', html: owner.flag, iconSize:[20,20], iconAnchor:[10,10] }) }).addTo(layerGroup);
+          }
+        }
+      }
+    }
+
+    map.on('moveend', ()=> renderTiles());
+    map.on('zoomend', ()=> renderTiles());
+
+    function tilePopupHtml(key, owner){
+      const ownerInfo = owner ? `<b>${owner.name}</b> ${owner.flag}` : '<i>Libre</i>';
+      return `<div class="tile-popup"><div><strong>Tuile</strong> ${key}</div><div>Propriétaire : ${ownerInfo}</div>
+        <div style="margin-top:6px;">
+        ${owner ? `<button id="att_${key}" class="btn btn-danger">Attaquer (coût ${ATTACK_COST})</button>` : `<button id="conq_${key}" class="btn btn-primary">Conquérir (coût ${CONQUER_COST})</button>`}
+        </div><div style="margin-top:6px; font-size:12px; color:#666;">1 tuile = 1 km × 1 km (échelle réelle)</div></div>`;
+    }
+
+    function onTileClick(mx, my, key){
+      const center = metersToLatLng(mx + TILE_M/2, my + TILE_M/2);
+      const owner = owners[key] || null;
+      const popupHtml = tilePopupHtml(key, owner);
+      L.popup().setLatLng([center.lat, center.lng]).setContent(popupHtml).openOn(map);
+      setTimeout(()=> {
+        const cbtn = document.getElementById('conq_'+key);
+        if(cbtn) cbtn.onclick = ()=> attemptConquer(key);
+        const abtn = document.getElementById('att_'+key);
+        if(abtn) abtn.onclick = ()=> attemptAttack(key);
+      },50);
+    }
+
+    function attemptConquer(key){
+      if(!player.name){ alert('Sauvegarde ton profil (nom/drapeau) avant.'); return; }
+      if(owners[key]){ alert('Tuile déjà occupée.'); return; }
+      const now = Date.now();
+      if(now - player.lastConquerAt < CONQUER_COOLDOWN_MS){ alert('Cooldown conquête actif.'); return; }
+      if(player.money < CONQUER_COST){ alert('Tu n\'as pas assez d\'argent.'); return; }
+      player.money -= CONQUER_COST;
+      player.lastConquerAt = now;
+      owners[key] = { name: player.name, flag: player.flag || '🏳️', conqueredAt: now };
+      saveOwners();
+      savePlayer();
+      log(`Tu as conquis ${key} (-${CONQUER_COST})`);
+      updateCounts();
+      renderTiles();
+      map.closePopup();
+    }
+
+    function attemptAttack(key){
+      if(!player.name){ alert('Sauvegarde ton profil (nom/drapeau) avant.'); return; }
+      const owner = owners[key];
+      if(!owner || owner.name === player.name){ alert('Tu ne peux pas attaquer cette cible.'); return; }
+      const now = Date.now();
+      if(now - player.lastAttackAt < ATTACK_COOLDOWN_MS){ alert('Cooldown attaque actif.'); return; }
+      if(player.money < ATTACK_COST){ alert('Tu n\'as pas assez d\'argent.'); return; }
+      player.money -= ATTACK_COST;
+      player.lastAttackAt = now;
+      const attackerStrength = Math.sqrt(player.conqueredCount+1) + Math.random()*1.5;
+      const defenderStrength = 1 + Math.random()*1.5;
+      if(attackerStrength > defenderStrength){
+        owners[key] = { name: player.name, flag: player.flag || '🏳️', conqueredAt: now };
+        log(`Victoire ! Tu as pris ${key} (-${ATTACK_COST})`);
+      } else {
+        log(`Défaite... attaque sur ${key} échouée (-${ATTACK_COST})`);
+      }
+      saveOwners();
+      savePlayer();
+      updateCounts();
+      renderTiles();
+      map.closePopup();
+    }
+
+    // income tick
+    setInterval(()=> {
+      const ownedCount = Object.values(owners).filter(o=> o.name === player.name).length;
+      if(ownedCount>0){
+        const gain = ownedCount * INCOME_PER_TILE;
+        player.money += gain;
+        savePlayer();
+        log(`+${gain} argent (revenu pour ${ownedCount} tuile(s))`);
+      }
+    }, INCOME_PERIOD_MS);
+
+    function updateUI(){
+      elName.value = player.name || '';
+      elFlag.value = player.flag || '';
+      elMoney.textContent = Math.floor(player.money);
+      const ownedCount = Object.values(owners).filter(o=> o.name === player.name).length;
+      elCount.textContent = ownedCount;
+      const now = Date.now();
+      elCdConq.textContent = now - player.lastConquerAt >= CONQUER_COOLDOWN_MS ? 'OK' : Math.ceil((CONQUER_COOLDOWN_MS - (now - player.lastConquerAt))/1000)+'s';
+      elCdAtt.textContent = now - player.lastAttackAt >= ATTACK_COOLDOWN_MS ? 'OK' : Math.ceil((ATTACK_COOLDOWN_MS - (now - player.lastAttackAt))/1000)+'s';
+    }
+
+    function log(text){
+      const time = new Date().toLocaleTimeString();
+      const div = document.createElement('div');
+      div.textContent = `[${time}] ${text}`;
+      elLog.prepend(div);
+      while(elLog.childElementCount>300) elLog.removeChild(elLog.lastChild);
+      updateUI();
+    }
+
+    function updateCounts(){
+      player.conqueredCount = Object.values(owners).filter(o=> o.name === player.name).length;
+      savePlayer();
+    }
+
+    renderTiles();
+    updateCounts();
+    updateUI();
+    setInterval(updateUI, 1000);
+
+    // scale indicator
+    const scaleDiv = L.control({position: 'bottomright'});
+    scaleDiv.onAdd = function() {
+      const el = L.DomUtil.create('div','scale-indicator');
+      el.style.background = 'rgba(255,255,255,0.9)';
+      el.style.padding = '6px';
+      el.style.borderRadius = '4px';
+      el.style.fontSize = '12px';
+      el.innerHTML = 'Échelle : 1 tuile = 1 km × 1 km';
+      return el;
+    };
+    scaleDiv.addTo(map);
+
+  } catch(err){
+    console.error('Erreur prototype:', err);
+    alert('Erreur: la démo a rencontré un problème. Ouvre la console du navigateur (F12) et copie l\'erreur ici si besoin.');
+    document.getElementById('loadingInfo').textContent = 'Erreur lors du chargement (voir console).';
+  }
+})(); 
+</script>
+</body>
+</html>
